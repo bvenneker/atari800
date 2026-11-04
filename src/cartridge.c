@@ -28,6 +28,7 @@
 #include <string.h>
 
 #include "atari.h"
+#include "cartbridge.h"
 #include "binload.h" /* BINLOAD_loading_basic */
 #include "cartridge.h"
 #include "memory.h"
@@ -1276,6 +1277,8 @@ static void PutByte(CARTRIDGE_image_t *cart, UWORD addr, UBYTE byte)
 /* a read from D500-D5FF area */
 UBYTE CARTRIDGE_GetByte(UWORD addr, int no_side_effects)
 {
+	if (CARTBRIDGE_enabled)
+		return CARTBRIDGE_GetByte(addr, no_side_effects);
 #ifdef AF80
 	if (AF80_enabled) {
 		return AF80_D5GetByte(addr, no_side_effects);
@@ -1300,6 +1303,10 @@ UBYTE CARTRIDGE_GetByte(UWORD addr, int no_side_effects)
 /* a write to D500-D5FF area */
 void CARTRIDGE_PutByte(UWORD addr, UBYTE byte)
 {
+	if (CARTBRIDGE_enabled) {
+		CARTBRIDGE_PutByte(addr, byte);
+		return;
+	}
 #ifdef AF80
 	if (AF80_enabled) {
 		AF80_D5PutByte(addr,byte);

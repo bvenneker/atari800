@@ -63,6 +63,7 @@ atari800_SOURCES = \
 	antic.c antic.h \
 	atari.c atari.h \
 	binload.c binload.h \
+	cartbridge.c cartbridge.h \
 	cartridge.c cartridge.h \
 	cartridge_info.c cartridge_info.h \
 	cassette.c cassette.h \

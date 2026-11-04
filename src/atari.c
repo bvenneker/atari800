@@ -89,6 +89,7 @@
 #include "platform.h"
 #include "pokey.h"
 #include "rtime.h"
+#include "cartbridge.h"
 #include "pbi.h"
 #include "sio.h"
 #include "sysrom.h"
@@ -882,6 +883,7 @@ int Atari800_Initialise(int *argc, char *argv[])
 #endif
 		|| !Devices_Initialise(argc, argv)
 		|| !RTIME_Initialise(argc, argv)
+		|| !CARTBRIDGE_Initialise(argc, argv)
 #ifdef IDE
 		|| !IDE_Initialise(argc, argv)
 #endif
@@ -1194,6 +1196,7 @@ int Atari800_Exit(int run_monitor)
 		PBI_Exit();
 		CASSETTE_Exit(); /* Finish writing to the cassette file */
 		CARTRIDGE_Exit();
+		CARTBRIDGE_Exit();
 		SIO_Exit();	/* umount disks, so temporary files are deleted */
 #ifdef IDE
 		IDE_Exit();
