@@ -6,11 +6,16 @@
  *   'P'             -> 'K' <version>      ping / sync
  *   'W' <lo> <val>  -> (no reply)         write cycle to $D5<lo>
  *   'R' <lo>        -> <val>              read cycle from $D5<lo>
+ *   'S' <val>       -> 'S' <rtr>          start byte: Mega waits up to 1 s for
+ *                                         RTR, then writes <val> to $D502;
+ *                                         <rtr> = 1 if RTR was seen (fw v4+)
  *
  * Usage: atari800 -cartbridge /dev/ttyACM0 [-cartbridge-debug <0|1|2>] program.xex
  *   debug 0: quiet
  *   debug 1: (default) data written to / read from $D502, and RTR/RTS changes
  *   debug 2: every $D5xx access
+ *   -cartbridge-startbyte <n>    let the Mega send <n> to $D502 when the
+ *                                emulator connects (decimal, $hex or 0xhex)
  * Debug lines go to stderr, unbuffered, with a timestamp in seconds.
  */
 
@@ -42,6 +47,7 @@ static char device[256];
 static UBYTE last_read[256];   /* returned for side-effect-free (monitor) reads */
 static unsigned long n_reads, n_writes, n_timeouts;
 static int debug_level = 1;
+static int start_byte = -1;        /* -1 = no start byte */
 static int last_rtr = -1, last_rts = -1;
 static struct timeval t_start;
 
@@ -210,6 +216,32 @@ static int open_port(const char *dev)
 	return FALSE;
 }
 
+/* Ask the Mega to send the start byte (it waits for RTR itself). */
+static void send_start_byte(void)
+{
+	UBYTE cmd[2];
+	UBYTE reply[2];
+
+	if (fw_version < 4) {
+		Log_print("cartbridge: firmware v%d can't send a start byte, flash cart_bridge.ino v4 or newer", fw_version);
+		return;
+	}
+	cmd[0] = 'S';
+	cmd[1] = (UBYTE) start_byte;
+	if (debug_level >= 1)
+		dbg("Start byte %s: Mega waits for RTR, then writes it to $D502", fmt_byte((UBYTE) start_byte));
+	if (!write_all(cmd, 2) || !read_all(reply, 2, 2000) || reply[0] != 'S') {
+		dbg("Start byte: no confirmation from Mega");
+		tcflush(fd, TCIFLUSH);
+		return;
+	}
+	n_writes++;
+	if (reply[1])
+		dbg("Start byte %d sent to $D502 (ESP32 was ready, RTR = 1)", start_byte);
+	else
+		dbg("Start byte %d sent to $D502 after 1 s WITHOUT RTR (ESP32 not ready?)", start_byte);
+}
+
 int CARTBRIDGE_Initialise(int *argc, char *argv[])
 {
 	int i, j;
@@ -227,6 +259,25 @@ int CARTBRIDGE_Initialise(int *argc, char *argv[])
 				return FALSE;
 			}
 		}
+		else if (strcmp(argv[i], "-cartbridge-startbyte") == 0) {
+			char *end;
+			const char *v;
+			int base = 0;
+			if (!i_a) {
+				Log_print("Missing argument for '%s'", argv[i]);
+				return FALSE;
+			}
+			v = argv[++i];
+			if (*v == '$') {
+				v++;
+				base = 16;
+			}
+			start_byte = (int) strtol(v, &end, base);
+			if (*v == '\0' || *end != '\0' || start_byte < 0 || start_byte > 255) {
+				Log_print("cartbridge: invalid start byte '%s' (use 0-255, $00-$FF or 0x00-0xFF)", argv[i]);
+				return FALSE;
+			}
+		}
 		else if (strcmp(argv[i], "-cartbridge-debug") == 0) {
 			if (i_a)
 				debug_level = atoi(argv[++i]);
@@ -239,6 +290,7 @@ int CARTBRIDGE_Initialise(int *argc, char *argv[])
 			if (strcmp(argv[i], "-help") == 0) {
 				Log_print("\t-cartbridge <dev> Forward $D5xx to a real cart via Arduino (e.g. /dev/ttyACM0)");
 				Log_print("\t-cartbridge-debug <n> 0=quiet, 1=$D502 data + RTR/RTS changes (default), 2=all $D5xx");
+				Log_print("\t-cartbridge-startbyte <n> Mega sends <n> to $D502 (after RTR) when the emulator connects");
 			}
 			argv[j++] = argv[i];
 		}
@@ -251,6 +303,8 @@ int CARTBRIDGE_Initialise(int *argc, char *argv[])
 		if (!open_port(device))
 			return FALSE;
 		CARTBRIDGE_enabled = TRUE;
+		if (start_byte >= 0)
+			send_start_byte();
 	}
 	return TRUE;
 }
