@@ -142,6 +142,21 @@ static int read_all(UBYTE *buf, int len, int timeout_ms)
 	return TRUE;
 }
 
+static int fw_version;
+
+static int ping_arduino(int timeout_ms)
+{
+	UBYTE ping = 'P';
+	UBYTE reply[2];
+	if (!write_all(&ping, 1))
+		return FALSE;
+	if (read_all(reply, 2, timeout_ms) && reply[0] == 'K') {
+		fw_version = reply[1];
+		return TRUE;
+	}
+	return FALSE;
+}
+
 static int open_port(const char *dev)
 {
 	struct termios tio;
@@ -163,22 +178,28 @@ static int open_port(const char *dev)
 	cfsetospeed(&tio, B115200);
 	tio.c_cflag |= CLOCAL | CREAD;
 	tio.c_cflag &= ~CRTSCTS;
+	/* Keep DTR asserted when the port is closed. Then the next time the
+	   port is opened DTR does not toggle, so the Mega is not reset again.
+	   (The very first open after plugging in the USB cable still resets it.) */
+	tio.c_cflag &= ~HUPCL;
 	tio.c_cc[VMIN] = 1;
 	tio.c_cc[VTIME] = 0;
 	tcsetattr(fd, TCSANOW, &tio);
 
-	/* Opening the port resets the Mega (DTR); wait for the bootloader. */
-	Log_print("cartbridge: waiting for Arduino on %s ...", dev);
+	/* Ask right away: if the Mega was not reset it answers immediately. */
+	tcflush(fd, TCIOFLUSH);
+	if (ping_arduino(300)) {
+		Log_print("cartbridge: connected without reset (firmware v%d)", fw_version);
+		return TRUE;
+	}
+
+	/* No answer: it is probably rebooting (DTR reset). Wait for the bootloader. */
+	Log_print("cartbridge: Arduino is resetting, waiting ...");
 	sleep(2);
 	tcflush(fd, TCIOFLUSH);
-
 	for (i = 0; i < 5; i++) {
-		UBYTE ping = 'P';
-		UBYTE reply[2];
-		if (!write_all(&ping, 1))
-			break;
-		if (read_all(reply, 2, 500) && reply[0] == 'K') {
-			Log_print("cartbridge: connected (firmware v%d)", reply[1]);
+		if (ping_arduino(500)) {
+			Log_print("cartbridge: connected after reset (firmware v%d)", fw_version);
 			return TRUE;
 		}
 		tcflush(fd, TCIFLUSH);
