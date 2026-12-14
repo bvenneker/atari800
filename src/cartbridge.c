@@ -7,11 +7,17 @@
  *   'W' <lo> <val>  -> (no reply)         write cycle to $D5<lo>
  *   'R' <lo>        -> <val>              read cycle from $D5<lo>
  *
- * Usage: atari800 -cartbridge /dev/ttyACM0 program.xex
+ * Usage: atari800 -cartbridge /dev/ttyACM0 [-cartbridge-debug <0|1|2>] program.xex
+ *   debug 0: quiet
+ *   debug 1: (default) data written to / read from $D502, and RTR/RTS changes
+ *   debug 2: every $D5xx access
+ * Debug lines go to stderr, unbuffered, with a timestamp in seconds.
  */
 
 #include "config.h"
 #include <stdio.h>
+#include <stdarg.h>
+#include <stdlib.h>
 #include <string.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -25,6 +31,9 @@
 #include "cartbridge.h"
 
 #define BRIDGE_TIMEOUT_MS 500
+#define DATA_REG 0x02          /* $D502: data register ('165 / '595) */
+
+/* Status bits: $D500 bit 0 = RTR, $D501 bit 1 = RTS (only A0/A1 decoded) */
 
 int CARTBRIDGE_enabled = FALSE;
 
@@ -32,6 +41,61 @@ static int fd = -1;
 static char device[256];
 static UBYTE last_read[256];   /* returned for side-effect-free (monitor) reads */
 static unsigned long n_reads, n_writes, n_timeouts;
+static int debug_level = 1;
+static int last_rtr = -1, last_rts = -1;
+static struct timeval t_start;
+
+static double elapsed(void)
+{
+	struct timeval now;
+	gettimeofday(&now, NULL);
+	return (now.tv_sec - t_start.tv_sec) + (now.tv_usec - t_start.tv_usec) / 1e6;
+}
+
+static void dbg(const char *fmt, ...)
+{
+	va_list ap;
+	fprintf(stderr, "[%9.3f] ", elapsed());
+	va_start(ap, fmt);
+	vfprintf(stderr, fmt, ap);
+	va_end(ap);
+	fputc('\n', stderr);
+	fflush(stderr);
+}
+
+/* "103 $67 %01100111 'g'" */
+static const char *fmt_byte(UBYTE v)
+{
+	static char buf[40];
+	char bits[9];
+	int i;
+	for (i = 0; i < 8; i++)
+		bits[i] = (v & (0x80 >> i)) ? '1' : '0';
+	bits[8] = '\0';
+	sprintf(buf, "%3d $%02X %%%s '%c'", v, v, bits, (v >= 32 && v < 127) ? v : '.');
+	return buf;
+}
+
+/* Report status bits when they change (always shown with debug >= 1). */
+static void track_status(UBYTE lo, UBYTE val)
+{
+	if ((lo & 0x03) == 0x00) {
+		int rtr = val & 0x01;
+		if (rtr != last_rtr) {
+			dbg("RTR %s%d  %s", last_rtr < 0 ? "" : (rtr ? "0 -> " : "1 -> "), rtr,
+			    rtr ? "(ESP32 ready to receive)" : "(ESP32 busy)");
+			last_rtr = rtr;
+		}
+	}
+	else if ((lo & 0x03) == 0x01) {
+		int rts = (val >> 1) & 0x01;
+		if (rts != last_rts) {
+			dbg("RTS %s%d  %s", last_rts < 0 ? "" : (rts ? "0 -> " : "1 -> "), rts,
+			    rts ? "(ESP32 has a byte ready in $D502)" : "(no byte waiting)");
+			last_rts = rts;
+		}
+	}
+}
 
 static int write_all(const UBYTE *buf, int len)
 {
@@ -142,15 +206,26 @@ int CARTBRIDGE_Initialise(int *argc, char *argv[])
 				return FALSE;
 			}
 		}
+		else if (strcmp(argv[i], "-cartbridge-debug") == 0) {
+			if (i_a)
+				debug_level = atoi(argv[++i]);
+			else {
+				Log_print("Missing argument for '%s'", argv[i]);
+				return FALSE;
+			}
+		}
 		else {
-			if (strcmp(argv[i], "-help") == 0)
+			if (strcmp(argv[i], "-help") == 0) {
 				Log_print("\t-cartbridge <dev> Forward $D5xx to a real cart via Arduino (e.g. /dev/ttyACM0)");
+				Log_print("\t-cartbridge-debug <n> 0=quiet, 1=$D502 data + RTR/RTS changes (default), 2=all $D5xx");
+			}
 			argv[j++] = argv[i];
 		}
 	}
 	*argc = j;
 
 	if (device[0] != '\0') {
+		gettimeofday(&t_start, NULL);
 		memset(last_read, 0xff, sizeof(last_read));
 		if (!open_port(device))
 			return FALSE;
@@ -185,12 +260,19 @@ UBYTE CARTBRIDGE_GetByte(UWORD addr, int no_side_effects)
 	n_reads++;
 	if (!write_all(cmd, 2) || !read_all(&val, 1, BRIDGE_TIMEOUT_MS)) {
 		n_timeouts++;
-		if (n_timeouts <= 10)
-			Log_print("cartbridge: read $%04X timed out", addr);
+		if (n_timeouts <= 10 || debug_level >= 1)
+			dbg("TIMEOUT reading $%04X (no answer from Arduino)", addr);
 		tcflush(fd, TCIFLUSH);
 		return 0xff;
 	}
 	last_read[lo] = val;
+
+	if (debug_level >= 2)
+		dbg("Atari <- $%04X: %s", addr, fmt_byte(val));
+	else if (debug_level == 1 && (lo & 0x03) == DATA_REG)
+		dbg("Atari <- $%04X: %s   (from ESP32)", addr, fmt_byte(val));
+	if (debug_level >= 1)
+		track_status(lo, val);
 	return val;
 }
 
@@ -204,5 +286,11 @@ void CARTBRIDGE_PutByte(UWORD addr, UBYTE byte)
 	cmd[1] = (UBYTE)(addr & 0xff);
 	cmd[2] = byte;
 	n_writes++;
-	write_all(cmd, 3);
+	if (!write_all(cmd, 3))
+		dbg("ERROR writing to Arduino: %s", strerror(errno));
+
+	if (debug_level >= 2)
+		dbg("Atari -> $%04X: %s", addr, fmt_byte(byte));
+	else if (debug_level == 1 && (cmd[1] & 0x03) == DATA_REG)
+		dbg("Atari -> $%04X: %s   (to ESP32)", addr, fmt_byte(byte));
 }
